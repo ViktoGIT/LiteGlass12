@@ -42,7 +42,11 @@
 
 - (void)setFlat:(BOOL)flat { if (_flat != flat) { _flat = flat; [self setNeedsLayout]; } }
 - (void)setCornerRadius:(CGFloat)r { if (_cornerRadius != r) { _cornerRadius = r; [self setNeedsLayout]; } }
-- (void)setFill:(UIColor *)c { _fill = c; self.backgroundColor = c ?: [UIColor clearColor]; }
+- (void)setFill:(UIColor *)c {
+    if (_fill == c || (c && [_fill isEqual:c])) return;
+    _fill = c;
+    self.backgroundColor = c ?: [UIColor clearColor];
+}
 - (void)setIntensity:(CGFloat)i { if (_intensity != i) { _intensity = i; [self setNeedsLayout]; } }
 
 static id LGW(CGFloat a, CGFloat k) {

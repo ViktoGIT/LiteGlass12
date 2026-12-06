@@ -50,24 +50,40 @@ static BOOL LGParentIsGlassHost(UIView *v) {
 }
 
 
-// Control Center (CCUI...) icindeki materyaller: ayar kapaliysa dokunma
+// Control Center icindeki view mi?  (Sinif adi onbellekli; SADECE "evet" sonucu onbelleklenir.
+// Eski surum "hayir"i de kalici onbellekliyordu: view CC hiyerarsisine tam baglanmadan once
+// bakilirsa yanlis "hayir" kalici oluyor ve CC'de bazen cam acik bazen kapali kaliyordu.)
+static BOOL LGClassIsCC(Class c) {
+    // Class isaretcisine gore onbellek (her layout'ta string olusturma maliyeti yok). 1 = hayir, 2 = evet
+    static CFMutableDictionaryRef cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = CFDictionaryCreateMutable(NULL, 0, NULL, NULL); });
+    const void *key = (__bridge const void *)c;
+    const void *hit = CFDictionaryGetValue(cache, key);
+    if (hit) return hit == (const void *)2;
+    NSString *n = NSStringFromClass(c);
+    BOOL yes = [n hasPrefix:@"CCUI"] || [n hasPrefix:@"SBControlCenter"] ||
+               [n rangeOfString:@"ControlCenter"].location != NSNotFound;
+    CFDictionarySetValue(cache, key, yes ? (const void *)2 : (const void *)1);
+    return yes;
+}
+
 static BOOL LGInControlCenter(UIView *host) {
     NSNumber *c = objc_getAssociatedObject(host, kLGInCC);
-    if (c) return c.boolValue;
-    if (!host.window) return NO;   // henuz hiyerarside degil, sonra tekrar bak
+    if (c && c.boolValue) return YES;
+    if (!host.window) return NO;   // henuz hiyerarside degil: sonra tekrar bak (onbellekleme)
     BOOL found = NO;
-    UIView *p = host;
-    for (int i = 0; p && i < 12; i++, p = p.superview) {
-        if ([NSStringFromClass([p class]) hasPrefix:@"CCUI"]) { found = YES; break; }
+    // View zinciri: pencereye kadar (sabit 12 sinir yok)
+    for (UIView *p = host; p; p = p.superview) {
+        if (LGClassIsCC([p class])) { found = YES; break; }
     }
-    // Control Center'in view controller'i uzerinden de kontrol et
+    // View controller / responder zinciri
     if (!found) {
-        UIResponder *r = host;
-        for (int i = 0; r && i < 14; i++, r = [r nextResponder]) {
-            if ([NSStringFromClass([r class]) hasPrefix:@"CCUI"]) { found = YES; break; }
+        for (UIResponder *r = host; r; r = [r nextResponder]) {
+            if (LGClassIsCC([r class])) { found = YES; break; }
         }
     }
-    objc_setAssociatedObject(host, kLGInCC, @(found), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (found) objc_setAssociatedObject(host, kLGInCC, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return found;
 }
 
@@ -235,7 +251,8 @@ static void LGAttach(UIView *host, UIView *content, LGKind kind) {
     BOOL huge = (s.width >= scr.width - 1 && s.height >= scr.height * 0.5);
 
     if (huge) LGRegisterHuge(host);
-    BOOL ccOff = (!P.controlCenter && LGInControlCenter(host));
+    BOOL inCC = LGInControlCenter(host);
+    BOOL ccOff = (!P.controlCenter && inCC);
     if (!P.enabled || !LGKindEnabled(kind) || tiny || huge || ccOff || (sibling && !host.superview)) {
         LGHideAll(host, sibling);
         return;
@@ -250,6 +267,9 @@ static void LGAttach(UIView *host, UIView *content, LGKind kind) {
     // Gercek isik kirilmasi koseleri yuvarlak yuzeylerde (dock tam genislik: hafif cam)
     BOOL dockMetal = (kind == LGKindDock && P.dockMetal);
     BOOL useMetal = P.metal && (!flat || dockMetal) && kind != LGKindOther && [LGEngine shared].available;
+    // Control Center onlarca kucuk modul tasir: her biri ayri CAMetalLayer olursa SpringBoard bogulur.
+    // CC'de varsayilan hafif cam (CALayer); Metal sadece ayrica acilirsa.
+    if (inCC && !P.controlCenterMetal) useMetal = NO;
 
     // Orijinal materyali gizle / seyrelt (sadece arka plan gorevi goren yuzeylerde)
     if (sibling) LGSetActive(host, YES);
@@ -548,6 +568,9 @@ static void LGAttachKey(UIView *btn) {
     UIView *anchor = (useMetal && m.superview == btn) ? (UIView *)m : (UIView *)g;
     LGPlace(pv, btn, anchor, YES);
     pv.hidden = NO;
+    // Basma vurgusu takili kalmasin (parmak kalkmis ama alpha 1 kaldiysa sifirla)
+    BOOL held = [btn isKindOfClass:[UIControl class]] && ((UIControl *)btn).highlighted;
+    if (!held && pv.alpha > 0.01 && pv.layer.animationKeys.count == 0) pv.alpha = 0;
     pv.layer.cornerRadius = r;
     if (!CGRectEqualToRect(pv.frame, fr)) pv.frame = fr;
 }

@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <mach/mach.h>
 
 // Shader ile ayni sirada, hepsi float
 typedef struct {
@@ -60,18 +61,23 @@ static NSString *LGShaderSource(void) {
     @"  float depth = max(-sd, 0.0);\n"
     @"  float bz = max(u.bezel, 1.0);\n"
     @"  float t = clamp(depth / bz, 0.0, 1.0);\n"
-    @"  float om = 1.0 - t;\n"
-    @"  float slope = om / sqrt(max(1.0 - om * om, 0.0025));\n"
-    @"  float sinT = slope * rsqrt(1.0 + slope * slope);\n"
-    @"  float sinR = sinT / u.ior;\n"
-    @"  float tanT = sinT * rsqrt(max(1.0 - sinT * sinT, 0.0004));\n"
-    @"  float tanR = sinR * rsqrt(max(1.0 - sinR * sinR, 0.0004));\n"
-    @"  float thickness = bz * u.refraction;\n"
-    @"  float disp = min(thickness * (tanT - tanR), bz * 1.5) * (t < 1.0 ? 1.0 : 0.0);\n"
+    @"  float disp = 0.0;\n"
+    @"  if (t < 1.0) {\n"
+    @"    float om = 1.0 - t;\n"
+    @"    float slope = om / sqrt(max(1.0 - om * om, 0.0025));\n"
+    @"    float sinT = slope * rsqrt(1.0 + slope * slope);\n"
+    @"    float sinR = sinT / u.ior;\n"
+    @"    float tanT = sinT * rsqrt(max(1.0 - sinT * sinT, 0.0004));\n"
+    @"    float tanR = sinR * rsqrt(max(1.0 - sinR * sinR, 0.0004));\n"
+    @"    float thickness = bz * u.refraction;\n"
+    @"    disp = min(thickness * (tanT - tanR), bz * 1.5);\n"
+    @"  }\n"
     @"  float3 col;\n"
     @"  if (u.lite > 0.5) {\n"
     @"    float2 uv = (float2(u.originX, u.originY) + (p - n * disp) * float2(u.scaleX, u.scaleY)) / float2(u.screenX, u.screenY);\n"
     @"    col = bg.sample(s, uv, level(0.0)).rgb;\n"
+    @"  } else if (u.dispersion < 0.0005) {\n"
+    @"    col = lg_bg(bg, s, u, p - n * disp, u.mip);\n"
     @"  } else {\n"
     @"    float dr = disp * (1.0 - u.dispersion);\n"
     @"    float dg = disp;\n"
@@ -83,15 +89,17 @@ static NSString *LGShaderSource(void) {
     @"  float lum = dot(col, float3(0.299, 0.587, 0.114));\n"
     @"  col = mix(float3(lum), col, u.saturation);\n"
     @"  col = mix(col, float3(u.tintR, u.tintG, u.tintB), u.tintA);\n"
-    @"  float2 L = normalize(float2(-0.55, -0.83));\n"
-    @"  float edgeLine = 1.0 - smoothstep(0.0, 1.3, depth);\n"
-    @"  float vert = 0.35 + 0.65 * abs(n.y);\n"
-    @"  float fres = edgeLine * vert * mix(0.32, 0.9, 1.0 - u.dark) * u.specular * 2.0;\n"
-    @"  float wide = exp(-depth / max(bz * 0.45, 1.0));\n"
-    @"  float g1 = pow(saturate(dot(n, L)), 2.2);\n"
-    @"  float g2 = pow(saturate(dot(n, -L)), 2.8) * 0.65;\n"
-    @"  float glare = (g1 + g2) * wide * u.specular * 0.18;\n"
-    @"  col += float3(fres + glare);\n"
+    @"  if (depth < bz * 6.0 + 1.3) {\n"
+    @"    float2 L = normalize(float2(-0.55, -0.83));\n"
+    @"    float edgeLine = 1.0 - smoothstep(0.0, 1.3, depth);\n"
+    @"    float vert = 0.35 + 0.65 * abs(n.y);\n"
+    @"    float fres = edgeLine * vert * mix(0.32, 0.9, 1.0 - u.dark) * u.specular * 2.0;\n"
+    @"    float wide = exp(-depth / max(bz * 0.45, 1.0));\n"
+    @"    float g1 = pow(saturate(dot(n, L)), 2.2);\n"
+    @"    float g2 = pow(saturate(dot(n, -L)), 2.8) * 0.65;\n"
+    @"    float glare = (g1 + g2) * wide * u.specular * 0.18;\n"
+    @"    col += float3(fres + glare);\n"
+    @"  }\n"
     @"  col = clamp(col, 0.0, 1.0);\n"
     @"  return float4(col * cover, cover);\n"
     @"}\n";
@@ -115,6 +123,11 @@ static NSString *LGShaderSource(void) {
     float _avgLum;
     CFTypeRef (*_screenFn)(void);
     BOOL _inApp;
+    dispatch_semaphore_t _inflight;   // GPU'da en fazla 2 komut tamponu: nextDrawable ana thread'i bloklamasin
+    BOOL _dead;                       // bellek siniri asildi: Metal kalici kapali (respring'e kadar)
+    CFTimeInterval _lastMemCheck, _lastMemLog;
+    NSMutableArray<NSString *> *_memLog;
+    CFTimeInterval _minGap;           // ekran yakalama maliyetine gore uyarlanan asgari aralik
 }
 
 + (instancetype)shared {
@@ -129,6 +142,7 @@ static NSString *LGShaderSource(void) {
         _views = [NSHashTable weakObjectsHashTable];
         _textures = [NSMutableArray array];
         _avgLum = 0.5f;
+        _inflight = dispatch_semaphore_create(2);
         _device = MTLCreateSystemDefaultDevice();
         // Ekran goruntusu: UIKit'in ozel fonksiyonu
         _screenFn = (CFTypeRef (*)(void))dlsym(RTLD_DEFAULT, "_UICreateScreenUIImage");
@@ -145,7 +159,65 @@ static NSString *LGShaderSource(void) {
     return self;
 }
 
-- (BOOL)available { return _pipeline != nil && _queue != nil; }
+- (BOOL)available { return !_dead && _pipeline != nil && _queue != nil; }
+
+#pragma mark - Bellek bekcisi
+// JetsamEvent: SpringBoard ~721 MB'ta "highwater" ile oldurulmus. Buradaki amac iki sey:
+// 1) her 30 sn'de bellek + Metal yuzey sayisini /var/mobile/Documents/LittleGlass12-mem.txt'e yazmak
+// 2) SpringBoard sinira yaklasirsa Metal'i kapatip cami hafif moda dusurmek (jetsam yerine)
+static const uint64_t kLGMemLimitMB = 400;
+
+static uint64_t LGFootprintMB(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &cnt) != KERN_SUCCESS) return 0;
+    return (uint64_t)(info.phys_footprint >> 20);
+}
+
+- (void)logMem:(uint64_t)mb force:(BOOL)force {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!force && now - _lastMemLog < 30.0) return;
+    _lastMemLog = now;
+    double drawMB = 0; NSUInteger n = 0;
+    for (LGMetalGlassView *v in _views.allObjects) {
+        CGSize s = v.metalLayer.drawableSize;
+        drawMB += s.width * s.height * 4.0 * 3.0 / 1048576.0;   // en kotu durum: 3 drawable
+        n++;
+    }
+    if (!_memLog) _memLog = [NSMutableArray array];
+    [_memLog addObject:[NSString stringWithFormat:@"%@ footprint=%lluMB metalViews=%lu drawableMB<=%.1f textures=%lu bitmap=%dx%d minGap=%.2f dead=%d",
+        [NSDate date], mb, (unsigned long)n, drawMB, (unsigned long)_textures.count, _bw, _bh, _minGap, _dead]];
+    while (_memLog.count > 80) [_memLog removeObjectAtIndex:0];
+    [[_memLog componentsJoinedByString:@"\n"] writeToFile:@"/var/mobile/Documents/LittleGlass12-mem.txt"
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+- (void)emergencyShutdown:(uint64_t)mb {
+    _dead = YES;
+    NSLog(@"[LittleGlass12] bellek %llu MB > %llu MB: Metal kapatildi", mb, kLGMemLimitMB);
+    [self logMem:mb force:YES];
+    if (_link) { [_link invalidate]; _link = nil; }
+    for (LGMetalGlassView *v in _views.allObjects) {
+        v.hidden = YES;
+        v.metalLayer.drawableSize = CGSizeMake(1, 1);   // buyuk drawable'lari birak
+    }
+    [_textures removeAllObjects];
+    if (_ctx) { CGContextRelease(_ctx); _ctx = NULL; }
+    if (_bitmap) { free(_bitmap); _bitmap = NULL; }
+    _bw = _bh = 0;
+    // Yuzeyler yeniden yerlesince hafif cama dussun
+    [[NSNotificationCenter defaultCenter] postNotificationName:LGPrefsChanged object:nil];
+}
+
+- (void)checkMemory {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - _lastMemCheck < 2.0) return;
+    _lastMemCheck = now;
+    uint64_t mb = LGFootprintMB();
+    if (mb == 0) return;
+    [self logMem:mb force:NO];
+    if (!_dead && mb > kLGMemLimitMB) [self emergencyShutdown:mb];
+}
 
 - (void)buildPipeline {
     NSError *err = nil;
@@ -223,27 +295,31 @@ static NSString *LGShaderSource(void) {
 
 - (void)tick:(CADisplayLink *)l {
     LGPrefs *P = [LGPrefs shared];
+    [self checkMemory];
     if (!P.enabled || !P.metal || !self.available) return;
 
     BOOL appFront = [self appInFront];
     NSMutableArray<LGMetalGlassView *> *visible = [NSMutableArray array];
     for (LGMetalGlassView *v in _views.allObjects) {
-        if (v.homeSurface && appFront) continue;
-        if ([self isVisible:v]) [visible addObject:v];
+        if (v.homeSurface && appFront) { v.dirty = YES; continue; }
+        if ([self isVisible:v]) [visible addObject:v]; else v.dirty = YES;
     }
     if (visible.count == 0) return;
 
     CFTimeInterval now = CACurrentMediaTime();
     double fps = MAX(2.0, MIN(30.0, (double)P.fps));
-    double interval = 1.0 / fps;
+    double interval = MAX(1.0 / fps, _minGap);
     if (_idle > 8) interval *= 3.0;   // ekran duruyorsa seyrek yakala
     BOOL anyDirty = NO;
     for (LGMetalGlassView *v in visible) if (v.dirty) { anyDirty = YES; break; }
 
     BOOL captured = NO;
-    if (now - _lastCapture >= interval || (anyDirty && now - _lastCapture >= 0.08)) {
+    if (now - _lastCapture >= interval || (anyDirty && now - _lastCapture >= MAX(0.08, _minGap))) {
         _lastCapture = now;
         captured = [self capture:P];
+        // Yakalama ana thread'de senkron: maliyetinin ~6 kati aralik birak (en fazla ~1/6 sure harcasin)
+        CFTimeInterval cost = CACurrentMediaTime() - now;
+        _minGap = _minGap * 0.5 + MIN(cost * 6.0, 0.75) * 0.5;
         if (captured) { if (_bgChanged) _idle = 0; else _idle++; }
     }
     if (_textures.count != 2) return;
@@ -251,7 +327,10 @@ static NSString *LGShaderSource(void) {
     UIWindow *w0 = visible.firstObject.window;
     CGSize screen = w0.screen.bounds.size;
     NSMutableArray *rects = [NSMutableArray array];
-    BOOL needDraw = (captured && _bgChanged);
+    BOOL bgDraw = (captured && _bgChanged);
+    BOOL needDraw = bgDraw;
+    NSMutableIndexSet *changed = [NSMutableIndexSet indexSet];
+    NSUInteger ci = 0;
     for (LGMetalGlassView *v in visible) {
         CALayer *pl = v.layer.presentationLayer ?: v.layer;
         UIWindow *win = v.window;
@@ -259,12 +338,20 @@ static NSString *LGShaderSource(void) {
         r.origin.x += win.frame.origin.x;
         r.origin.y += win.frame.origin.y;
         [rects addObject:[NSValue valueWithCGRect:r]];
-        if (v.dirty || !CGRectEqualToRect(r, v.lastRect)) needDraw = YES;
+        if (v.dirty || !CGRectEqualToRect(r, v.lastRect)) { needDraw = YES; [changed addIndex:ci]; }
+        ci++;
     }
     if (!needDraw) return;
 
+    // GPU geride ise bu turu atla (nextDrawable ana thread'i 1 sn'ye kadar bloklayabilir -> lag / watchdog)
+    if (dispatch_semaphore_wait(_inflight, DISPATCH_TIME_NOW) != 0) {
+        for (LGMetalGlassView *v in visible) v.dirty = YES;
+        return;
+    }
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
-    if (!cb) return;
+    if (!cb) { dispatch_semaphore_signal(_inflight); return; }
+    dispatch_semaphore_t sem = _inflight;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { dispatch_semaphore_signal(sem); }];
     id<MTLTexture> tex = _textures[_texIndex];
     if (captured && _bgChanged && P.blur > 0.01f) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -277,6 +364,7 @@ static NSString *LGShaderSource(void) {
 
     for (NSUInteger i = 0; i < visible.count; i++) {
         LGMetalGlassView *v = visible[i];
+        if (!bgDraw && ![changed containsIndex:i]) continue;   // arka plan ayni, bu view degismedi: son kare zaten dogru
         CGRect r = [rects[i] CGRectValue];
         v.lastRect = r;
         v.dirty = NO;
