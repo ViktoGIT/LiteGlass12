@@ -152,6 +152,20 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.4nn0yy.littleglass12</string>
+			<key>key</key>
+			<string>sharpText</string>
+			<key>label</key>
+			<string>Sharp text on notifications (hides them from screenshots)</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.4nn0yy.littleglass12/prefschanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
 			<false/>
 			<key>defaults</key>
 			<string>com.4nn0yy.littleglass12</string>
