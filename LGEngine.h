@@ -10,5 +10,6 @@
 - (void)registerView:(LGMetalGlassView *)v;
 - (void)unregisterView:(LGMetalGlassView *)v;
 - (void)refresh;   // ayarlar degisti
+- (void)noteActivity;   // dokunma oldu: yakalamayi hemen tam hiza cikar
 - (NSString *)debugSummary;   // hata ayiklama dokumu icin
 @end

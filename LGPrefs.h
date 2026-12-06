@@ -8,6 +8,7 @@ extern NSString *const LGPrefsChanged;
 @property (nonatomic, assign) BOOL dock;
 @property (nonatomic, assign) BOOL dockMetal;     // dock'ta isik kirilmasi
 @property (nonatomic, assign) BOOL folders;
+@property (nonatomic, assign) BOOL sharpText;  // bildirim/widget icerigini ekran yakalamadan haric tut (net yazi)
 @property (nonatomic, assign) BOOL banners;   // bildirim, widget, Control Center
 @property (nonatomic, assign) BOOL controlCenter; // deneysel
 @property (nonatomic, assign) BOOL controlCenterMetal; // Control Center'de Metal kirilma (agir, varsayilan kapali)

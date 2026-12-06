@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -15,6 +16,50 @@ static const void *kLGReqAlpha = &kLGReqAlpha;   // sistemin istedigi alpha
 static const void *kLGActive = &kLGActive;       // bu materyalde cam aktif mi
 static const void *kLGFactor = &kLGFactor;       // ozel alpha carpani (sifre ekrani blur'u)
 static const void *kLGInCC = &kLGInCC;           // Control Center icinde mi (onbellek)
+static const void *kLGHotT = &kLGHotT;           // layout dongusu korumasi: pencere baslangici
+static const void *kLGHotN = &kLGHotN;           // layout dongusu korumasi: cagri sayisi
+
+// ---- Emniyet agi: SpringBoard ana thread'i %100 CPU ile (watchdog'a kadar ~120 sn) donarsa ----
+// backboardd "stacks" kayitlarinda ana thread TH_RUN, 119-134 sn kullanici CPU'su, bellek 450-680 MB:
+// layout geri besleme dongusu belirtisi. Iki onlem: (1) ayni view icin kisa surede cok fazla LGAttach
+// cagrisi gelirse bu turu atla, (2) ana thread 6 sn'den uzun yanit vermezse cam islemlerini 90 sn durdur.
+static volatile double gKillUntil = 0;
+static volatile double gBeat = 0;
+static volatile BOOL gBeatPending = NO;
+static inline BOOL LGKilled(void) { return CACurrentMediaTime() < gKillUntil; }
+
+static BOOL LGHot(UIView *v) {
+    double now = CACurrentMediaTime();
+    NSNumber *t0 = objc_getAssociatedObject(v, kLGHotT);
+    if (!t0 || now - t0.doubleValue > 0.1) {
+        objc_setAssociatedObject(v, kLGHotT, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, kLGHotN, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return NO;
+    }
+    int n = [objc_getAssociatedObject(v, kLGHotN) intValue] + 1;
+    objc_setAssociatedObject(v, kLGHotN, @(n), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return n > 40;   // 100 ms'de 40'tan fazla: normal animasyon degil (60 fps ~ 6 cagri)
+}
+
+static void LGStartWatchdog(void) {
+    static dispatch_source_t timer;
+    dispatch_queue_t q = dispatch_queue_create("com.4nn0yy.littleglass12.watch", DISPATCH_QUEUE_SERIAL);
+    gBeat = CACurrentMediaTime();
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(timer, ^{
+        double now = CACurrentMediaTime();
+        if (now - gBeat > 6.0 && now >= gKillUntil) {
+            gKillUntil = now + 90.0;
+            NSLog(@"[LittleGlass12] ana thread %.0f sn yanit vermiyor: cam 90 sn durduruldu", now - gBeat);
+        }
+        if (!gBeatPending) {
+            gBeatPending = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{ gBeat = CACurrentMediaTime(); gBeatPending = NO; });
+        }
+    });
+    dispatch_resume(timer);
+}
 static const void *kLGIconImg = &kLGIconImg;     // ikon gorselinin view'i (onbellek)
 static NSHashTable *gHosts;
 
@@ -74,12 +119,14 @@ static BOOL LGInControlCenter(UIView *host) {
     if (!host.window) return NO;   // henuz hiyerarside degil: sonra tekrar bak (onbellekleme)
     BOOL found = NO;
     // View zinciri: pencereye kadar (sabit 12 sinir yok)
-    for (UIView *p = host; p; p = p.superview) {
+    int hop = 0;
+    for (UIView *p = host; p && hop < 60; p = p.superview, hop++) {
         if (LGClassIsCC([p class])) { found = YES; break; }
     }
     // View controller / responder zinciri
     if (!found) {
-        for (UIResponder *r = host; r; r = [r nextResponder]) {
+        hop = 0;
+        for (UIResponder *r = host; r && hop < 60; r = [r nextResponder], hop++) {
             if (LGClassIsCC([r class])) { found = YES; break; }
         }
     }
@@ -102,6 +149,7 @@ static BOOL gBypass = NO;   // kendi atamalarimizda carpani tekrar uygulama
 static CGFloat LGAdjustAlpha(UIView *v, CGFloat a) {
     if (gBypass) return a;
     objc_setAssociatedObject(v, kLGReqAlpha, @(a), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (LGKilled()) return a;
     if ([objc_getAssociatedObject(v, kLGActive) boolValue]) {
         NSNumber *f = objc_getAssociatedObject(v, kLGFactor);
         return a * (f ? f.doubleValue : [LGPrefs shared].materialAlpha);
@@ -243,9 +291,24 @@ static void LGPasscodeSet(BOOL up) {
     LGApplyPasscodeBlur();
 }
 
+static const void *kLGExcl = &kLGExcl;
+// Cam yuzeyin ustundeki icerik (yazi vb.) ekran yakalamaya girerse, cam icinde dusuk cozunurluklu ve
+// gecikmeli bir kopyasi gorunur: yazi bulanik/hayalet gibi olur. Bildirim/widget kapsayicisini yakalamadan
+// haric tut (ekranda normal gorunur; sadece yakalama/ekran goruntusunde yok sayilir).
+static void LGExcludeFromCapture(UIView *sv) {
+    if (!sv || [sv isKindOfClass:[UIWindow class]]) return;
+    if ([objc_getAssociatedObject(sv, kLGExcl) boolValue]) return;
+    CGSize ss = sv.bounds.size, scr = [UIScreen mainScreen].bounds.size;
+    if (ss.width < 24 || ss.height < 24) return;                          // henuz yerlesmemis: sonra tekrar dene
+    if (ss.width * ss.height > scr.width * scr.height * 0.35) return;     // buyuk kapsayicilara dokunma
+    @try { [sv.layer setValue:@(0x12) forKey:@"disableUpdateMask"]; } @catch (__unused NSException *e) {}
+    objc_setAssociatedObject(sv, kLGExcl, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 static CGFloat gRadiusOverride = -1;   // yuzen dock: arka plan view'i yaricap bildirmez, platter'dan alinir
 
 static void LGAttach(UIView *host, UIView *content, LGKind kind) {
+    if (LGKilled() || LGHot(host)) return;
     LGPrefs *P = [LGPrefs shared];
     BOOL sibling = (kind != LGKindOther);
     CGSize s = host.bounds.size;
@@ -264,6 +327,7 @@ static void LGAttach(UIView *host, UIView *content, LGKind kind) {
     [gHosts addObject:host];
 
     UIView *container = sibling ? host.superview : content;
+    if (kind == LGKindBanner && !inCC && sibling && P.sharpText) LGExcludeFromCapture(host.superview);
     CGRect fr = sibling ? host.frame : container.bounds;
     CGFloat r = LGRadius(host);
     if (gRadiusOverride >= 0) r = gRadiusOverride;
@@ -489,6 +553,9 @@ static void LGKeyPress(UIView *btn, BOOL down) {
 }
 
 static void LGKeyWindowChanged(UIView *btn) {
+    // Tus gorunurken/gizlenirken takili kalmis basma vurgusunu sifirla (debug dokumunde "3" tusunda alpha 1 takiliydi)
+    UIView *pvStuck = objc_getAssociatedObject(btn, kLGPressKey);
+    if (pvStuck) { [pvStuck.layer removeAllAnimations]; pvStuck.alpha = 0; }
     if (btn.window) { gLastKey = btn; LGPasscodeSet(YES); }
     else LGPasscodeSet(NO);
 }
@@ -505,6 +572,7 @@ static void LGAttachKeysIn(UIView *c, int depth) {
 }
 
 static void LGAttachKey(UIView *btn) {
+    if (LGKilled() || LGHot(btn)) return;
     LGPrefs *P = [LGPrefs shared];
     if (btn.window) gLastKey = btn;
     LGGlassView *g = objc_getAssociatedObject(btn, kLGKey);
@@ -560,6 +628,7 @@ static void LGAttachKey(UIView *btn) {
         m.hidden = NO;
         m.cornerRadius = r;
         m.strength = 1.8;
+        m.adaptEdge = YES;
         m.homeSurface = NO;   // kilit ekraninda uygulama on planda sayilsa da ciz
         if (!CGRectEqualToRect(m.frame, fr)) m.frame = fr;
     } else if (m) {
@@ -763,6 +832,16 @@ static void LGImageAdded(const struct mach_header *mh, intptr_t slide) {
 %end
 
 // _UIBackdropView: tam ekransa yakin blur'lar icin (sifre arka plani olabilir)
+// Dokunma olunca ekran yakalamayi hizlandir (durgunken seyrek yakalama icin)
+%group TCH
+%hook UIWindow
+- (void)sendEvent:(UIEvent *)e {
+    %orig;
+    if (e.type == UIEventTypeTouches) [[LGEngine shared] noteActivity];
+}
+%end
+%end
+
 %group BD
 %hook _UIBackdropView
 - (void)layoutSubviews {
@@ -843,7 +922,9 @@ static void LGImageAddedSB(const struct mach_header *mh, intptr_t slide) {
             if (objc_getClass("SBFolderIconBackgroundView")) %init(FI);
             if (objc_getClass("SBIconView")) %init(IC);
             %init(VE);
+            %init(TCH);
             LGInitPasscode();
+            LGStartWatchdog();
             _dyld_register_func_for_add_image(LGImageAddedSB);
         } else {
             // Uygulama surecleri: sadece Liquid Tab entegrasyonu

@@ -45,6 +45,7 @@ static void LGPrefsCallback(CFNotificationCenterRef c, void *o, CFStringRef n, c
     _folders    = LGBool(@"folders", YES);
     _banners    = LGBool(@"banners", YES);
     _controlCenter = LGBool(@"controlCenter", NO);
+    _sharpText = LGBool(@"sharpText", YES);
     _controlCenterMetal = LGBool(@"controlCenterMetal", NO);
     _passcode   = LGBool(@"passcode", YES);
     _passcodeBlur = LGFloat(@"passcodeBlur", 0.35f);

@@ -15,6 +15,7 @@ typedef struct {
     float radius, dark;
     float tintR, tintG, tintB, tintA;
     float ior, bezel, dispersion, specular, mip, saturation, refraction, lite;
+    float adapt;
 } LGUniforms;
 
 // Yuvarlak koseli dikdortgen SDF + dis bukey kenar (Snell) ile isik kirilmasi.
@@ -27,6 +28,7 @@ static NSString *LGShaderSource(void) {
     @"  float sizeX, sizeY; float originX, originY; float scaleX, scaleY; float screenX, screenY;\n"
     @"  float radius, dark; float tintR, tintG, tintB, tintA;\n"
     @"  float ior, bezel, dispersion, specular, mip, saturation, refraction, lite;\n"
+    @"  float adapt;\n"
     @"};\n"
     @"vertex LGOut lg_vertex(uint vid [[vertex_id]]) {\n"
     @"  float2 p = float2(float((vid << 1) & 2), float(vid & 2));\n"
@@ -98,7 +100,9 @@ static NSString *LGShaderSource(void) {
     @"    float g1 = pow(saturate(dot(n, L)), 2.2);\n"
     @"    float g2 = pow(saturate(dot(n, -L)), 2.8) * 0.65;\n"
     @"    float glare = (g1 + g2) * wide * u.specular * 0.18;\n"
-    @"    col += float3(fres + glare);\n"
+    @"    float bright = smoothstep(0.55, 0.9, lum) * u.adapt;\n"
+    @"    col += float3(fres * (1.0 - 0.6 * bright) + glare * (1.0 - 0.5 * bright));\n"
+    @"    col -= float3(edgeLine * bright * 0.16);\n"
     @"  }\n"
     @"  col = clamp(col, 0.0, 1.0);\n"
     @"  return float4(col * cover, cover);\n"
@@ -127,6 +131,7 @@ static NSString *LGShaderSource(void) {
     BOOL _dead;                       // bellek siniri asildi: Metal kalici kapali (respring'e kadar)
     CFTimeInterval _lastMemCheck, _lastMemLog;
     NSMutableArray<NSString *> *_memLog;
+    CFTimeInterval _lastActivity;     // son dokunma zamani
     CFTimeInterval _minGap;           // ekran yakalama maliyetine gore uyarlanan asgari aralik
 }
 
@@ -176,7 +181,7 @@ static uint64_t LGFootprintMB(void) {
 
 - (void)logMem:(uint64_t)mb force:(BOOL)force {
     CFTimeInterval now = CACurrentMediaTime();
-    if (!force && now - _lastMemLog < 30.0) return;
+    if (!force && now - _lastMemLog < 10.0) return;
     _lastMemLog = now;
     double drawMB = 0; NSUInteger n = 0;
     for (LGMetalGlassView *v in _views.allObjects) {
@@ -224,13 +229,21 @@ static uint64_t LGFootprintMB(void) {
     return o;
 }
 
+- (void)noteActivity {
+    _lastActivity = CACurrentMediaTime();
+    _idle = 0;
+}
+
 - (void)checkMemory {
     CFTimeInterval now = CACurrentMediaTime();
     if (now - _lastMemCheck < 2.0) return;
     _lastMemCheck = now;
     uint64_t mb = LGFootprintMB();
     if (mb == 0) return;
-    [self logMem:mb force:NO];
+    static uint64_t lastMB = 0;
+    BOOL jump = (lastMB && mb > lastMB + 40);   // ani sicrama (ornegin Control Center acilisi): hemen kaydet
+    lastMB = mb;
+    [self logMem:mb force:jump];
     if (!_dead && mb > kLGMemLimitMB) [self emergencyShutdown:mb];
 }
 
@@ -325,8 +338,13 @@ static uint64_t LGFootprintMB(void) {
     double fps = MAX(2.0, MIN(30.0, (double)P.fps));
     double interval = MAX(1.0 / fps, _minGap);
     if (_idle > 8) interval *= 3.0;   // ekran duruyorsa seyrek yakala
+    if (_idle > 40) interval *= 2.0;  // uzun suredir hic degismediyse daha da seyrek
     BOOL anyDirty = NO;
     for (LGMetalGlassView *v in visible) if (v.dirty) { anyDirty = YES; break; }
+
+    // Durgun ekran: dokunma yok, hicbir cam yuzey degismedi ve arka plan da degismiyorsa saniyede ~1 yakalama yeter.
+    // Arka plan degisirse _idle sifirlanir ve tam hiza donulur; dokunma da aninda tam hiza dondurur.
+    if (_idle > 8 && !anyDirty && (now - _lastActivity) > 1.5) interval = MAX(interval, 1.0);
 
     BOOL captured = NO;
     if (now - _lastCapture >= interval || (anyDirty && now - _lastCapture >= MAX(0.08, _minGap))) {
@@ -341,6 +359,8 @@ static uint64_t LGFootprintMB(void) {
 
     UIWindow *w0 = visible.firstObject.window;
     CGSize screen = w0.screen.bounds.size;
+    BOOL screenOK = (screen.width > 1 && screen.height > 1);
+    CGRect screenRect = CGRectMake(0, 0, screen.width, screen.height);
     NSMutableArray *rects = [NSMutableArray array];
     BOOL bgDraw = (captured && _bgChanged);
     BOOL needDraw = bgDraw;
@@ -353,6 +373,8 @@ static uint64_t LGFootprintMB(void) {
         r.origin.x += win.frame.origin.x;
         r.origin.y += win.frame.origin.y;
         [rects addObject:[NSValue valueWithCGRect:r]];
+        // Tamamen ekran disindaki yuzey cizilmez; geri girince rect degisti sayilip bir kez cizilir
+        if (screenOK && !CGRectIntersectsRect(r, screenRect)) { v.dirty = NO; v.lastRect = CGRectNull; ci++; continue; }
         if (v.dirty || !CGRectEqualToRect(r, v.lastRect)) { needDraw = YES; [changed addIndex:ci]; }
         ci++;
     }
@@ -381,6 +403,7 @@ static uint64_t LGFootprintMB(void) {
         LGMetalGlassView *v = visible[i];
         if (!bgDraw && ![changed containsIndex:i]) continue;   // arka plan ayni, bu view degismedi: son kare zaten dogru
         CGRect r = [rects[i] CGRectValue];
+        if (screenOK && !CGRectIntersectsRect(r, screenRect)) continue;
         v.lastRect = r;
         v.dirty = NO;
         id<CAMetalDrawable> drawable = [v.metalLayer nextDrawable];
@@ -414,6 +437,7 @@ static uint64_t LGFootprintMB(void) {
         u.saturation = 1.18f;
         u.refraction = P.refraction * v.strength;
         u.lite = P.lite ? 1 : 0;
+        u.adapt = v.adaptEdge ? 1.0f : 0.0f;
 
         [enc setRenderPipelineState:_pipeline];
         [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
