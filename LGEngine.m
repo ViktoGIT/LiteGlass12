@@ -209,6 +209,21 @@ static uint64_t LGFootprintMB(void) {
     [[NSNotificationCenter defaultCenter] postNotificationName:LGPrefsChanged object:nil];
 }
 
+- (NSString *)debugSummary {
+    LGPrefs *P = [LGPrefs shared];
+    NSMutableString *o = [NSMutableString string];
+    [o appendFormat:@"ENGINE available=%d dead=%d link=%d views=%lu textures=%lu minGap=%.2f footprint=%lluMB\n",
+        self.available, _dead, _link != nil, (unsigned long)_views.count, (unsigned long)_textures.count, _minGap, LGFootprintMB()];
+    [o appendFormat:@"PREFS enabled=%d metal=%d lite=%d dock=%d dockMetal=%d passcode=%d keyMetal=%d keyBlur=%.2f others=%d banners=%d cc=%d ccMetal=%d\n",
+        P.enabled, P.metal, P.lite, P.dock, P.dockMetal, P.passcode, P.keyMetal, P.keyBlur, P.others, P.banners, P.controlCenter, P.controlCenterMetal];
+    for (LGMetalGlassView *v in _views.allObjects) {
+        [o appendFormat:@"  METAL %p frame=%@ super=%@ window=%@ visible=%d hidden=%d dirty=%d drawable=%@\n",
+            v, NSStringFromCGRect(v.frame), NSStringFromClass([v.superview class]), NSStringFromClass([v.window class]),
+            [self isVisible:v], v.hidden, v.dirty, NSStringFromCGSize(v.metalLayer.drawableSize)];
+    }
+    return o;
+}
+
 - (void)checkMemory {
     CFTimeInterval now = CACurrentMediaTime();
     if (now - _lastMemCheck < 2.0) return;

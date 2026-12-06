@@ -215,6 +215,7 @@ static void LGDumpView(UIView *v, int depth, NSMutableString *out) {
 }
 static void LGDumpHierarchy(void) {
     NSMutableString *out = [NSMutableString stringWithFormat:@"LittleGlass12 debug %@\n", [NSDate date]];
+    [out appendString:[[LGEngine shared] debugSummary]];
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
         [out appendFormat:@"WINDOW %@ level=%.0f frame=%@ hid=%d a=%.2f\n", NSStringFromClass([w class]),
             w.windowLevel, NSStringFromCGRect(w.frame), w.hidden, w.alpha];
@@ -242,6 +243,8 @@ static void LGPasscodeSet(BOOL up) {
     LGApplyPasscodeBlur();
 }
 
+static CGFloat gRadiusOverride = -1;   // yuzen dock: arka plan view'i yaricap bildirmez, platter'dan alinir
+
 static void LGAttach(UIView *host, UIView *content, LGKind kind) {
     LGPrefs *P = [LGPrefs shared];
     BOOL sibling = (kind != LGKindOther);
@@ -263,6 +266,7 @@ static void LGAttach(UIView *host, UIView *content, LGKind kind) {
     UIView *container = sibling ? host.superview : content;
     CGRect fr = sibling ? host.frame : container.bounds;
     CGFloat r = LGRadius(host);
+    if (gRadiusOverride >= 0) r = gRadiusOverride;
     BOOL flat = (r < 1);
     // Gercek isik kirilmasi koseleri yuvarlak yuzeylerde (dock tam genislik: hafif cam)
     BOOL dockMetal = (kind == LGKindDock && P.dockMetal);
@@ -533,7 +537,13 @@ static void LGAttachKey(UIView *btn) {
         g = [[LGGlassView alloc] initWithFrame:fr];
         objc_setAssociatedObject(btn, kLGKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (g.superview != btn) [btn insertSubview:g atIndex:0];
+    // Stok blur dairesi camin ustunde kalip camin gorunmesini engellemesin:
+    // "Keypad button blur" ~0 iken cam, dairenin hemen ustune yerlesir.
+    if (circle && circle.superview == btn && P.keyBlur < 0.05f) {
+        LGPlace(g, btn, circle, YES);
+    } else if (btn.subviews.firstObject != g) {
+        [btn insertSubview:g atIndex:0];
+    }
     g.hidden = NO;
     g.flat = NO;
     g.cornerRadius = r;
@@ -590,13 +600,25 @@ static void LGAttachKey(UIView *btn) {
 %end
 %end
 
+// Dock arka plani mi? Dogrudan SBDockView cocugu olmayabilir (iPad): ust zincirde "Dock" gecen sinif ara
+static BOOL LGUnderDock(UIView *v) {
+    if (v.bounds.size.width < 200) return NO;   // dock arka plani genis bir yuzeydir (klasor ikonlari degil)
+    Class dc = NSClassFromString(@"SBDockView");
+    int n = 0;
+    for (UIView *p = v.superview; p && n < 6; p = p.superview, n++) {
+        if (dc && [p isKindOfClass:dc]) return YES;
+        if ([NSStringFromClass([p class]) rangeOfString:@"Dock"].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
 // Dock ve diger wallpaper blur yuzeyleri
 %group WP
 %hook SBWallpaperEffectView
 - (void)layoutSubviews {
     %orig;
     UIView *v = (UIView *)self;
-    BOOL inDock = [v.superview isKindOfClass:NSClassFromString(@"SBDockView")];
+    BOOL inDock = LGUnderDock(v);
     LGAttach(v, v, inDock ? LGKindDock : LGKindOther);
 }
 - (void)setAlpha:(CGFloat)a {
@@ -754,8 +776,36 @@ static void LGImageAdded(const struct mach_header *mh, intptr_t slide) {
 %end
 %end
 
+// iPad (iOS 11/12) yuzen dock: SBFloatingDockView > SBFloatingDockPlatterView.
+// Arka plani platter'in "_backgroundView" ozelligidir (_UIBackdropView), SBWallpaperEffectView degil.
+static void LGAttachPlatter(UIView *platter) {
+    UIView *bg = nil;
+    @try { id b = [platter valueForKey:@"_backgroundView"]; if ([b isKindOfClass:[UIView class]]) bg = b; } @catch (__unused NSException *e) {}
+    if (!bg || !bg.superview) return;
+    CGFloat maxR = 0;
+    @try { id n = [platter valueForKey:@"maximumContinuousCornerRadius"]; if ([n isKindOfClass:[NSNumber class]]) maxR = [n doubleValue]; } @catch (__unused NSException *e) {}
+    CGSize s = bg.bounds.size;
+    CGFloat r = MIN(maxR > 0 ? maxR : 30.0, MIN(s.width, s.height) / 2.0);
+    gRadiusOverride = r;
+    LGAttach(bg, bg, LGKindDock);
+    gRadiusOverride = -1;
+    LGMetalGlassView *m = objc_getAssociatedObject(bg, kLGMetalKey);
+    if (m) m.homeSurface = NO;   // uygulamalarin ustunde acilan dock'ta da ciz
+}
+
+%group FD
+%hook SBFloatingDockPlatterView
+- (void)layoutSubviews {
+    %orig;
+    LGAttachPlatter((UIView *)self);
+}
+%end
+%end
+
+static BOOL gFD = NO;
 static BOOL gPC[8];
 static void LGInitPasscode(void) {
+    if (!gFD && objc_getClass("SBFloatingDockPlatterView")) { gFD = YES; %init(FD); }
     if (!gPC[1] && objc_getClass("TPNumberPadButton")) { gPC[1] = YES; %init(PC1); }
     if (!gPC[2] && objc_getClass("SBUIPasscodeNumberPadButton")) { gPC[2] = YES; %init(PC2); }
     if (!gPC[3] && objc_getClass("TPNumberPadLightStyleButton")) { gPC[3] = YES; %init(PC3); }
